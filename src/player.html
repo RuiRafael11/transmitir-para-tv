@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ecrã do PC</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  video { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: contain; background: #000; }
+  #msg { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #fff;
+         font: 600 34px/1.4 sans-serif; text-align: center; text-shadow: 0 2px 6px #000; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 24px; text-align: center; color: #fff;
+          font: 500 24px sans-serif; text-shadow: 0 2px 6px #000; display: none; }
+  #lat { position: fixed; right: 16px; top: 12px; color: #ff0; font: 700 26px monospace;
+         text-shadow: 0 0 4px #000; display: none; }
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline></video>
+<div id="msg">A ligar ao PC…</div>
+<div id="hint">Carregue em OK no comando para ativar o som e o ecrã inteiro</div>
+<div id="lat"></div>
+<script>
+(function () {
+  "use strict";
+  var video = document.getElementById("v"), msg = document.getElementById("msg");
+  var hint = document.getElementById("hint"), latEl = document.getElementById("lat");
+  var ws, ms, sb, queue = [], offset = 0, bestRtt = 1e9, retry = 0, gotFrame = false;
+  function qp(name, def) { var m = new RegExp("[?&]" + name + "=([^&]*)").exec(location.search); return m ? parseFloat(m[1]) : def; }
+  var TARGET = qp("target", 100) / 1000, HARD_JUMP = 1.5;   // seconds: buffer we aim for / when to jump instead
+  var lastSeek = 0, lastAppend = 0, floor = 0, drainStart = 0, drainPauseUntil = 0, refT = 0, refB = 0, floorUntil = 0, FPS = 60;
+  var DRAIN_FAST = qp("dfast", 5) / 100, DRAIN_SLOW = qp("dslow", 2) / 100;   // fraction of real time
+  HARD_JUMP = 3.0;
+  var lat = [], jumps = 0, stalls = 0, lastStat = 0, delivery = null;
+  var awaitingInit = true, resets = 0, lastReset = 0, recentJumps = [], resetReason = "";
+  var reserve = 0, lastLoss = 0;
+
+  function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+  function log(m) { send({ t: "log", msg: m }); }
+  window.onerror = function (m, s, l) { log("onerror " + m + " @" + l); };
+
+  function connect() {
+    ws = new WebSocket("ws://" + location.host + "/ws");
+    ws.binaryType = "arraybuffer";
+    ws.onopen = function () { retry = 0; awaitingInit = true; ping(); };
+    ws.onclose = function () {
+      msg.style.display = "block"; msg.textContent = "Ligação ao PC perdida — a tentar de novo…";
+      setTimeout(connect, Math.min(5000, 500 * (++retry)));
+    };
+    ws.onmessage = function (e) {
+      if (typeof e.data === "string") {
+        var m = JSON.parse(e.data);
+        if (m.t === "init") {
+          FPS = m.fps || 60;
+          if (FPS === 60 && m.height === 1080) {
+            TARGET = qp("target", 110) / 1000;
+            AUDIO_LEAD = 0.12;
+          } else if (FPS === 30 && m.height === 1080) {
+            // This LG often stalls and refills to 1 s below ~0.5 s at Full HD.
+            TARGET = qp("target", 740) / 1000;
+            DRAIN_FAST = qp("dfast", 9) / 100;
+            DRAIN_SLOW = qp("dslow", 3) / 100;
+            AUDIO_LEAD = Math.max(0.08, TARGET - 0.05);
+          }
+          setup(m.mime);
+        }
+        else if (m.t === "sent" && bestRtt < 100) {
+          delivery = Math.max(0, Math.round(Date.now() + offset - m.ms));
+        }
+        else if (m.t === "pong") {
+          var now = Date.now(), rtt = now - m.c;
+          if (rtt < bestRtt) { bestRtt = rtt; offset = m.s - (m.c + rtt / 2); }
+        }
+        return;
+      }
+      if (awaitingInit) return;            // leftovers of a pipeline we asked to restart
+      queue.push(e.data); pump();
+    };
+  }
+
+  // Ask the PC for a fresh encoder + a clean MediaSource (same as stopping/starting, but ~1 s and automatic).
+  function softReset(reason) {
+    var t = Date.now();
+    if (t - lastReset < 5000 || !ws || ws.readyState !== 1) return;
+    lastReset = t; resets++; resetReason = reason;
+    log("reset " + reason + " ct=" + video.currentTime.toFixed(2) + " q=" + queue.length +
+        " ranges=" + (sb ? sb.buffered.length : -1));
+    awaitingInit = true; queue = []; sb = null;
+    send({ t: "restart", reason: reason });
+  }
+
+  function ping() { send({ t: "ping", c: Date.now() }); }
+  setInterval(function () { bestRtt += 2; ping(); }, 1000);   // let the estimate age slowly
+
+  function setup(mime) {
+    queue = []; gotFrame = false; sb = null; awaitingInit = false;
+    lastCT = -1; lastCTChange = Date.now(); video.playbackRate = 1;
+    floor = 0; drainStart = 0; drainPauseUntil = 0;
+    if (ms) {
+      try { if (ms.readyState === "open") ms.endOfStream(); } catch (e) {}
+      try { URL.revokeObjectURL(video.src); } catch (e) {}
+      freshVideo();   // a player that went bad on this TV stays bad, so restart with a brand-new element
+    }
+    if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {
+      msg.textContent = "Este browser não suporta o vídeo (" + mime + ")"; log("unsupported " + mime); return;
+    }
+    ms = new MediaSource();
+    video.src = URL.createObjectURL(ms);
+    ms.addEventListener("sourceopen", function () {
+      sb = ms.addSourceBuffer(mime);
+      sb.mode = "segments";
+      sb.addEventListener("updateend", function () { trim(); pump(); });
+      pump();
+    }, { once: true });
+  }
+
+  // Drain extra delay without touching playbackRate: each new frame is placed slightly earlier on the
+  // timeline (a few % of the real time since the previous one), so playback at 1x slowly catches up.
+  function drain() {
+    var now = Date.now(), dt = Math.min(100, now - lastAppend); lastAppend = now;
+    // Don't drain on a burst after the TV's event loop has been blocked.
+    if (FPS === 30 && video.videoHeight === 1080 && (dt >= 95 || queue.length > 2)) {
+      drainPauseUntil = now + 500;
+      return;
+    }
+    if (!gotFrame || video.readyState < 3 || !sb.buffered.length) return;
+    var behind = sb.buffered.end(sb.buffered.length - 1) - video.currentTime;
+    if (FPS === 60 && video.videoHeight === 1080) {
+      // One fragment per frame. Count fragments instead of wall time: on this
+      // TV bursts can otherwise keep extending the 250 ms pause indefinitely.
+      if (video.currentTime <= 0) return;
+      // Avoid forcing the LG down to its decoding limit during initial catch-up.
+      var startup = Math.min(0.09, Math.max(0, 40 - video.currentTime) * 0.004);
+      var error = behind - TARGET - Math.max(startup, reserve);
+      if (error > 0.012) {
+        sb.timestampOffset -= Math.min(0.09, error * 0.32) / FPS;
+      } else if (error < -0.012) {
+        sb.timestampOffset += Math.min(0.04, -error * 0.45) / FPS;
+      }
+      return;
+    }
+    if (floor && now > floorUntil) floor = 0;          // re-check the floor now and then
+    var goal = Math.max(TARGET, floor, 5.5 / FPS);     // the TV holds ~5 frames whatever we do
+    var pct = behind > goal + 0.3 ? DRAIN_FAST : behind > goal + 0.03 ? DRAIN_SLOW : 0;
+    if (!pct || now < drainPauseUntil) { drainStart = 0; return; }
+    // The TV keeps a minimum of a few frames buffered; draining against that floor, or for too long,
+    // upsets its decoder just like a playbackRate change. So stop when it no longer helps.
+    if (!drainStart) { drainStart = refT = now; refB = behind; }
+    if (now - refT > 3000) {
+      // Flat for 3 s while draining = the TV's own minimum (a few frames, always well under 0.4 s).
+      if (refB - behind < 0.03 && behind < 0.4) { floor = behind; floorUntil = now + 60000; drainStart = 0; return; }
+      refT = now; refB = behind;
+    }
+    if (now - drainStart > 25000) { drainPauseUntil = now + 10000; drainStart = 0; return; }
+    sb.timestampOffset -= dt / 1000 * pct;
+  }
+
+  function pump() {
+    if (!sb || sb.updating || !queue.length) return;
+    if (gotFrame) { try { drain(); } catch (e) {} }
+    try { sb.appendBuffer(queue.shift()); }
+    catch (err) {
+      log("append " + err.name);
+      if (err.name === "QuotaExceededError") { queue = []; try { sb.remove(0, video.currentTime - 1); } catch (e) {} }
+      else softReset("append-" + err.name);
+    }
+  }
+
+  function trim() {
+    if (!sb) return;
+    var b = sb.buffered; if (!b.length) return;
+    var end = b.end(b.length - 1);
+    if (!gotFrame) {
+      gotFrame = true; start();
+    } else {
+      // Stay live with occasional single jumps. NEVER change playbackRate: on this TV any rate other
+      // than 1x makes the decoder drop 90-100 % of frames after ~15 s (measured), i.e. the stutter+freeze.
+      var behind = end - video.currentTime, t = Date.now();
+      // (Small lags are drained in pump() by shifting timestamps; a seek here is only for big lags,
+      //  because after a seek the TV re-buffers ~0.9 s before it plays again.)
+      if (video.readyState >= 3 && t - lastSeek > 1000 && behind > HARD_JUMP) {
+        video.currentTime = end - TARGET;
+        jumps++; lastSeek = t;
+        recentJumps.push(t);
+        while (recentJumps.length && t - recentJumps[0] > 30000) recentJumps.shift();
+        if (recentJumps.length >= 3) { recentJumps = []; softReset("jumps"); return; }
+      }
+    }
+    if (sb && video.currentTime - b.start(0) > qp("keep", 30) && !sb.updating) {   // drop old video, rarely
+      try { sb.remove(b.start(0), video.currentTime - 15); } catch (e) {}
+    }
+  }
+
+  function start() {
+    msg.style.display = "none";
+    var p = video.play();
+    if (p && p.catch) p.catch(function () {
+      video.muted = true; video.play(); hint.style.display = "block";   // autoplay with sound blocked
+    });
+  }
+  function onWaiting() { stalls++; }
+  video.addEventListener("waiting", onWaiting);
+  function freshVideo() {
+    var nv = document.createElement("video");
+    nv.id = "v"; nv.autoplay = true; nv.setAttribute("playsinline", ""); nv.muted = video.muted;
+    nv.addEventListener("waiting", onWaiting);
+    var old = video;
+    old.parentNode.replaceChild(nv, old);
+    try { old.removeAttribute("src"); old.load(); } catch (e) {}
+    video = nv; prevQ = null;
+  }
+
+  // --- Sound: 16-bit stereo PCM at 48 kHz over its own WebSocket, scheduled with Web Audio.
+  var actx = null, aws = null, nextT = 0, AUDIO_LEAD = 0.08, audioLate = 0, audioDrops = 0, audioOn = false;
+  function audioStart() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { log("no WebAudio"); return; }
+    try { actx = new AC({ latencyHint: "interactive", sampleRate: 48000 }); }
+    catch (e) { actx = new AC(); }
+    if (actx.state !== "running") {
+      actx.resume().then(function () { audioOn = actx.state === "running"; if (!audioOn) hint.style.display = "block"; });
+      setTimeout(function () { if (actx.state !== "running") hint.style.display = "block"; }, 1500);
+    } else audioOn = true;
+    aconnect();
+  }
+  function aconnect() {
+    aws = new WebSocket("ws://" + location.host + "/audio");
+    aws.binaryType = "arraybuffer";
+    aws.onclose = function () { setTimeout(aconnect, 1500); };
+    aws.onmessage = function (e) {
+      if (!actx || actx.state !== "running") return;
+      if (!gotFrame || awaitingInit) return;
+      var pcm = new Int16Array(e.data), n = pcm.length / 2;
+      var buf = actx.createBuffer(2, n, 48000), L = buf.getChannelData(0), R = buf.getChannelData(1);
+      for (var i = 0; i < n; i++) { L[i] = pcm[2 * i] / 32768; R[i] = pcm[2 * i + 1] / 32768; }
+      var now = actx.currentTime;
+      if (nextT < now + 0.02) { nextT = now + AUDIO_LEAD; audioLate++; }   // underrun: restart lead
+      else if (nextT > now + AUDIO_LEAD + 0.06) { audioDrops++; return; }    // too far behind live: drop a chunk
+      var src = actx.createBufferSource(); src.buffer = buf; src.connect(actx.destination);
+      src.start(nextT); nextT += buf.duration;
+    };
+  }
+  window.__audioState = function () {
+    return actx ? { state: actx.state, lead_ms: Math.round((nextT - actx.currentTime) * 1000),
+                    base_ms: Math.round((actx.baseLatency || 0) * 1000), underruns: audioLate, drops: audioDrops } : null;
+  };
+
+  function userGesture() {
+    hint.style.display = "none"; video.muted = false; video.play();
+    if (actx && actx.state !== "running") actx.resume();
+    var el = document.documentElement, rf = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (rf && !document.fullscreenElement && !document.webkitFullscreenElement) { try { rf.call(el); } catch (e) {} }
+  }
+  document.addEventListener("keydown", userGesture);
+  document.addEventListener("click", userGesture);
+
+  // --- Latency probe: the PC can show a strip of 24 black/white squares encoding its clock (ms mod 2^20).
+  //     We read it back from the decoded video and compare with our (PC-synchronised) clock.
+  var cv = document.createElement("canvas"), cx = cv.getContext("2d");
+  var DEBUG_PROBE = /debug/.test(location.search), lastDbg = 0;
+  function readProbe() {
+    var w = video.videoWidth, h = video.videoHeight; if (!w) return null;
+    // Strip is drawn at the top-left of the captured screen: 26 cells of (cell) px, starting at (0,0).
+    var cell = w * 20 / 1920, n = 26;  // PC draws 20 px cells on a 1920-wide screen
+    var cw = Math.ceil(cell * n), ch = Math.ceil(cell);
+    cv.width = cw; cv.height = ch;
+    cx.drawImage(video, 0, 0, cw, ch, 0, 0, cw, ch);
+    var d = cx.getImageData(0, 0, cw, ch).data, bits = [];
+    for (var i = 0; i < n; i++) {
+      var x = Math.floor((i + 0.5) * cell), y = Math.floor(ch / 2), k = (y * cw + x) * 4;
+      bits.push((d[k] + d[k + 1] + d[k + 2]) / 3 > 128 ? 1 : 0);
+    }
+    if (DEBUG_PROBE && Date.now() - lastDbg > 5000) {
+      lastDbg = Date.now();
+      log("probe bits " + bits.join("") + " px0=" + d[0] + "," + d[1] + "," + d[2] + " cell=" + cell.toFixed(1));
+    }
+    // frame: 1 0 [20 data bits] parity 0 1 1   (start marker 1 0, end marker 0 1 1 ... see probe.py)
+    if (bits[0] !== 1 || bits[1] !== 0 || bits[23] !== 0 || bits[24] !== 1 || bits[25] !== 1) return null;
+    var v = 0, par = 0;
+    for (var j = 0; j < 20; j++) { v = v * 2 + bits[2 + j]; par ^= bits[2 + j]; }
+    if (par !== bits[22]) return null;
+    return v;
+  }
+  // Reading pixels back from the video every frame stalls the TV's GPU and, over time, makes playback
+  // stutter and freeze. So the latency probe only runs when the page is opened with ?debug.
+  function onFrame() {
+    var v = null; try { v = readProbe(); } catch (e) {}
+    if (v !== null) {
+      var now = (Date.now() + offset) % 1048576, d = (now - v + 1048576) % 1048576;
+      if (d < 5000) { lat.push(d); if (lat.length > 120) lat.shift(); }
+    }
+    schedule();
+  }
+  function schedule() {
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onFrame);
+    else setTimeout(function () { requestAnimationFrame(onFrame); }, 16);
+  }
+
+  // --- Watchdog: if the picture stops moving, falls far behind or drops most frames, restart cleanly.
+  var lastCT = -1, lastCTChange = Date.now(), prevQ = null, badDrops = 0;
+  function watchdog() {
+    var t = Date.now();
+    if (!sb || !gotFrame || awaitingInit) { lastCTChange = t; return; }
+    var ct = video.currentTime;
+    if (ct !== lastCT) { lastCT = ct; lastCTChange = t; return; }
+    if (t - lastCTChange < 1500) return;
+    // Frozen. A gap in the buffer? Hop over it first.
+    var b = sb.buffered;
+    for (var i = 0; i < b.length; i++) {
+      if (b.start(i) > ct + 0.001 && b.end(i) - b.start(i) > 0.05) {
+        log("gap hop " + ct.toFixed(2) + " -> " + b.start(i).toFixed(2));
+        video.currentTime = b.start(i) + 0.01; lastCTChange = t; return;
+      }
+    }
+    if (video.paused) { try { video.play(); } catch (e) {} }
+    if (t - lastCTChange > 2500) softReset("frozen");
+  }
+  setInterval(watchdog, 500);
+
+  function stats() {
+    var t = Date.now();
+    {
+      lastStat = t;
+      if (gotFrame && sb && !awaitingInit && queue.length > 90) softReset("queue");
+      var qq = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+      if (qq && prevQ && qq.totalVideoFrames > prevQ.totalVideoFrames) {
+        var dt = qq.totalVideoFrames - prevQ.totalVideoFrames, dd = qq.droppedVideoFrames - prevQ.droppedVideoFrames;
+        if (FPS === 60 && video.videoHeight === 1080) {
+          if (dd > dt * 0.06 && video.currentTime > 15) {
+            reserve = Math.min(0.12, reserve + 0.035);
+            lastLoss = t;
+          } else if (t - lastLoss > 15000 && dd === 0) {
+            reserve = Math.max(0, reserve - 0.005);
+          }
+        }
+        badDrops = dd / dt > 0.5 ? badDrops + 1 : 0;
+        if (badDrops >= 3 && !qp("nodropreset", 0)) { badDrops = 0; softReset("drops"); }
+      }
+      prevQ = qq ? { totalVideoFrames: qq.totalVideoFrames, droppedVideoFrames: qq.droppedVideoFrames } : null;
+      var s = lat.slice().sort(function (a, b) { return a - b; });
+      var med = s.length ? s[Math.floor(s.length / 2)] : null;
+      var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+      var b = sb && sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) - video.currentTime : null;
+      send({ t: "stat", latency_ms: med, p10: s.length ? s[Math.floor(s.length * 0.1)] : null,
+             p90: s.length ? s[Math.floor(s.length * 0.9)] : null, samples: s.length,
+             buffer_ms: b === null ? null : Math.round(b * 1000), jumps: jumps, stalls: stalls,
+             dropped: q.droppedVideoFrames, total: q.totalVideoFrames, rtt: bestRtt, muted: video.muted,
+             w: video.videoWidth, h: video.videoHeight, paused: video.paused, rs: video.readyState,
+             ct: Math.round(video.currentTime * 1000) / 1000, ranges: sb ? sb.buffered.length : 0,
+             rate: video.playbackRate, audio: window.__audioState(), resets: resets, reset_reason: resetReason,
+             queue: queue.length, delivery_ms: delivery, tso: sb ? Math.round(sb.timestampOffset * 1000) : null,
+             floor_ms: Math.round(floor * 1000) });
+      if (med !== null) { latEl.style.display = "block"; latEl.textContent = med + " ms"; }
+      else latEl.style.display = "none";
+      lat = [];
+    }
+  }
+  setInterval(stats, 2000);
+  if (qp("testreset", 0)) setTimeout(function () { softReset("test"); }, qp("testreset", 0) * 1000);
+  if (DEBUG_PROBE) schedule();
+  connect();
+  if (!/noaudio/.test(location.search)) audioStart();
+})();
+</script>
+</body>
+</html>

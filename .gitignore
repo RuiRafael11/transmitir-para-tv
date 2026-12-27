@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+bin/
+*.exe
+*.zip
+# Local data: TV pairing key, addresses and session logs
+config.json
+clientkey.txt
+*.log
+*.err
+backup-*/
